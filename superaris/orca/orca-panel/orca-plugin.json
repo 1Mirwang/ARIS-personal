@@ -1,0 +1,16 @@
+{
+  "manifestVersion": 2,
+  "id": "superaris-panel",
+  "name": "SuperARIS",
+  "version": "1.5.3",
+  "description": "Manage local API cards and launch a SuperARIS research team with per-role providers.",
+  "engines": {"orca": ">=1.4.290"},
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "worker.mjs",
+  "contributes": {
+    "panels": [{"id": "team", "title": "SuperARIS", "icon": "layers", "entry": "panel.tsx", "ui": "components"}],
+    "commands": [{"id": "superaris.open", "title": "SuperARIS: 打开配置面板"}],
+    "statusBarItems": [{"id": "superaris", "text": "SuperARIS", "icon": "layers", "command": "superaris.open"}]
+  }
+}
