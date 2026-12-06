@@ -20,6 +20,8 @@
 
 **[项目主页](https://wanshuiyin.github.io/SuperARIS/) · [GitHub](https://github.com/wanshuiyin/SuperARIS)**
 
+本仓库包含 [Windows Orca 适配与三角色 Idea 提议工作流](superaris/orca/README.md)。
+
 [![SuperARIS 演示：个人科研 Agent 与常驻协作团队](https://raw.githubusercontent.com/wanshuiyin/SuperARIS/main/assets/demo-zh.gif)](https://wanshuiyin.github.io/SuperARIS/media/demo-zh.mp4)
 
 *演示预览 · 点击观看 1080p 高清视频（约 21 秒）。*

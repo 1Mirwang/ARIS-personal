@@ -20,6 +20,8 @@ Put ARIS workflows in the hands of a persistent team: your main agent coordinate
 
 **[Homepage](https://wanshuiyin.github.io/SuperARIS/) · [GitHub](https://github.com/wanshuiyin/SuperARIS)**
 
+This repository includes the [Windows Orca integration and three-role Idea proposal workflow](superaris/orca/README.md).
+
 [![SuperARIS demo: a personal research agent and its persistent team](https://raw.githubusercontent.com/wanshuiyin/SuperARIS/main/assets/demo-en.gif)](https://wanshuiyin.github.io/SuperARIS/media/demo-en.mp4)
 
 *Demo preview · click to watch the full 1080p video (~21 seconds).*

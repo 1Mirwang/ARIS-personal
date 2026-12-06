@@ -1,0 +1,4 @@
+interface:
+  display_name: "ARIS Idea 提议"
+  short_description: "共享检索、独立构思、交叉评审投票与 PI Writer 定稿"
+  default_prompt: "用 $aris-idea-proposal 让 SuperARIS 团队共同筛选这个课题的 Idea，并交给 PI Writer 定稿。"
