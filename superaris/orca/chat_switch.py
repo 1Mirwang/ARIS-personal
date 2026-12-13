@@ -95,9 +95,14 @@ def check_idle(client, project, records, *, require_no_active=True):
 def prepare_chat(client, project, role, old, profile, model, target, stage, checkpoint, *, focus=False):
     agent, chat_model, effort = target
     pending = stage['roles'].setdefault(role, {})
-    if pending.get('phase') == 'failed':
+    if pending.get('phase') == 'submitted' and finished_without_tab(client, pending['session']):
+        pending['phase'] = 'closed'
+    if pending.get('phase') in {'failed', 'closed'}:
         stage.setdefault('failed_probes', {}).setdefault(role, []).append(pending)
         stage['roles'][role] = pending = {}
+    previous_session = old.get('chat_session_id')
+    if previous_session and pending.get('session') == previous_session:
+        raise ValueError('启动回执指向原会话，请核对 Orca 的新标签页。')
     if not pending:
         pending['phase'] = 'launching'
         state.write(checkpoint, stage)
@@ -106,7 +111,8 @@ def prepare_chat(client, project, role, old, profile, model, target, stage, chec
         result = response.get('result', {})
         outcome = result.get('outcome', {})
         session_id = outcome.get('sessionId')
-        if result.get('worktreeId') != workspace or outcome.get('kind') != 'structured' or not session_id:
+        if (result.get('worktreeId') != workspace or outcome.get('kind') != 'structured'
+                or not session_id or session_id == previous_session):
             raise OrcaError('Orca 未返回目标工作区的聊天会话。请检查 Orca 中的启动结果。')
         pending.update(phase='launched', session=session_id, launch=response)
         state.write(checkpoint, stage)
@@ -143,7 +149,7 @@ def prepare_chat(client, project, role, old, profile, model, target, stage, chec
                     raise ValueError('Antigravity 原生聊天返回账号停用提示。请在官方客户端核对登录状态。')
                 raise ValueError(f'{routes.ROLES[role]}的中转返回上游账号停用提示。可测试并应用另一条供应商线路。')
             raise ValueError(f'{routes.ROLES[role]}的聊天测试尚未完成。再次切换会继续等待这条请求。')
-    if claude_route.applies(role, profile):
+    if agent == 'claude' and claude_route.applies(role, profile):
         claude_route.require_verified(project, profile)
     record = {key: value for key, value in old.items() if key not in TERMINAL_FIELDS}
     record.update(pane_id=handle, chat_session_id=pending['session'], chat_agent=agent, chat_model=chat_model,
@@ -152,7 +158,28 @@ def prepare_chat(client, project, role, old, profile, model, target, stage, chec
                   delivery={'phase': 'chat_ready', 'receipt': pending['receipt']})
     if profile.source != 'official':
         record['credential'] = {'profile': profile.key, 'fingerprint': routes.key_fingerprint(routes._secret(profile))}
-    return client.verify_owner(record, project)
+    try:
+        return client.verify_owner(record, project)
+    except OrcaError:
+        if not finished_without_tab(client, pending['session']):
+            raise
+        pending['phase'] = 'closed'
+        state.write(checkpoint, stage)
+        raise ValueError(f'{routes.ROLES[role]}的新对话已回复测试，但 Orca 中的标签页已关闭。'
+                         '再次应用可重新打开并验证新对话。') from None
+
+
+def finished_without_tab(client, session):
+    handle = 'orca_session_id:' + session
+    try:
+        location = client.call('agent', 'show', handle).get('result', {})
+        if (location.get('orcaSessionId') != session or location.get('kind') != 'chat'
+                or location.get('places') != []):
+            return False
+        transcript = client.call('agent', 'read', handle, '--limit', '2').get('result', {})
+        return transcript.get('orcaSessionId') == session and transcript.get('state') == 'done'
+    except OrcaError:
+        return False  # An unavailable runtime is not proof that the tab was closed.
 
 
 def probe_answered(client, handle, prompt):

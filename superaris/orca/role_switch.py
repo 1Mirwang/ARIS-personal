@@ -5,11 +5,12 @@ import time
 
 from superaris import receiver, runtime, state
 from superaris.bridge import quiet_listener
-from superaris.orca import Orca
+from superaris.orca import Orca, OrcaError
 from superaris.platform import FileLock, LockBusy
 
 import chat_switch
 import native_chat
+import role_restart
 import routes
 
 
@@ -35,8 +36,15 @@ def check_quiet(client, project, bound, role):
     if bridge.get('attempts') or bridge.get('settles') or old.get('delivery', {}).get('phase') in {'attempting', 'unknown'}:
         raise ValueError('项目还有未核实的投递回执。请先核对回执。')
     if old.get('chat_session_id'):
-        if client.verify_owner(old, project)['status'] not in IDLE:
-            raise ValueError(f'{routes.ROLES[role]}还在处理消息，请等当前请求结束。')
+        label = routes.ROLES[role]
+        status = role_restart.placement(client, old)
+        if status == 'hidden':
+            if role_restart.archived_chat_state(client, old) not in IDLE:
+                raise ValueError(f'无法确认{label}的旧会话已空闲。请从 Orca 会话历史核对后再切换。')
+        elif status == 'missing':
+            raise ValueError(f'Orca 找不到{label}的旧会话记录。请用「重启{label}」恢复该角色，再应用新线路。')
+        elif status not in IDLE:
+            raise ValueError(f'{label}还在处理消息，请等当前请求结束。')
     else:
         chat_switch.check_idle(client, project, {role: old}, require_no_active=False)
 
@@ -50,7 +58,7 @@ def check_quiet(client, project, bound, role):
     return old
 
 
-def apply(project, role, profile, model, progress):
+def apply(project, role, profile, model, progress, *, focus=True):
     root = state.directory(project)
     if not selectable(runtime.binding(project), role):
         raise ValueError('请先打开已有的 Orca 工程或写作会话。')
@@ -59,12 +67,12 @@ def apply(project, role, profile, model, progress):
     except LockBusy as exc:
         raise ValueError('该项目正在切换会话。') from exc
     try:
-        return _apply(project, root, role, profile, model, progress)
+        return _apply(project, root, role, profile, model, progress, focus=focus)
     finally:
         lock.release()
 
 
-def _apply(project, root, role, profile, model, progress):
+def _apply(project, root, role, profile, model, progress, *, focus):
     bound = runtime.binding(project)
     client = Orca(project, bound=bound)
     old = check_quiet(client, project, bound, role)
@@ -75,7 +83,7 @@ def _apply(project, root, role, profile, model, progress):
     choices = {role: (profile, model)}
     routes.check_official_account(client, choices)
     target = native_chat.prepare(client, choices)[role]
-    new = chat_switch.prepare_chat(client, project, role, old, profile, model, target, stage, checkpoint, focus=True)
+    new = chat_switch.prepare_chat(client, project, role, old, profile, model, target, stage, checkpoint, focus=focus)
 
     receiving = receiver.status(project)
     stopped = receiving['enabled'] and receiving['managed_process_alive']
@@ -102,5 +110,8 @@ def _apply(project, root, role, profile, model, progress):
             receiver.ensure_receiver(project)
 
     title = f'SuperARIS · {routes.ROLES[role]} · {project.name}'
-    client.call('chat', 'rename', '--session', new['chat_session_id'], '--name', title)
+    try:
+        client.call('chat', 'rename', '--session', new['chat_session_id'], '--name', title)
+    except OrcaError:
+        pass  # The binding has already been committed and does not depend on the title.
     return f'{routes.ROLES[role]}已应用 {profile.label} · {model}。可从新会话继续待办。'

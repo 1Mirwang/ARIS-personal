@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "superaris-routes",
   "name": "SuperARIS Role Routing",
-  "version": "1.3.5",
+  "version": "1.3.7",
   "description": "Applies a local provider and model assignment to an explicitly requested SuperARIS launch.",
   "engines": {"orca": ">=1.4.290"},
   "execution": "trusted-worker",

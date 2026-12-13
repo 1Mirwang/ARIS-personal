@@ -6,9 +6,27 @@ import subprocess
 import sys
 
 from superaris import state
+from superaris.orca import OrcaError
 from superaris.platform import FileLock
 
 import routes
+import effort
+
+
+def native(client, role, profile, model):
+    # Never trust the generic Claude aliases as proof a custom model has a picker.
+    if not applies(role, profile):
+        return False
+    wanted = effort.levels('claude', model)
+    if not wanted:
+        return True
+    try:
+        result = client.call('agent', 'models', '--agent', 'claude',
+                             '--worktree', 'path:' + str(client.project), timeout=20)['result']
+    except OrcaError:
+        return False
+    return any(row.get('id') == model and {e.get('value') for e in row.get('efforts', [])} == set(wanted)
+               for row in result.get('models', []))
 
 
 def applies(role, profile):

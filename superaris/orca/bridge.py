@@ -8,9 +8,16 @@ import sys
 from superaris import runtime, state
 from superaris.orca import Orca
 import routes
+import effort
 import native_chat
 import role_switch
+import role_restart
+import team_recovery
 import claude_route
+import standalone
+import media
+import media_cache
+import media_session
 
 
 PREFERENCES = routes.DATA / 'preferences.json'
@@ -31,9 +38,11 @@ def describe_project(project: Path) -> dict:
                     'endpoint': record.get('provider_endpoint', ''),
                     'agent': record['harness'],
                     'surface': 'chat' if record.get('chat_session_id') else 'terminal',
+                    'sessionId': record.get('chat_session_id', ''),
                     'chatAgent': record.get('chat_agent', ''),
                     'chatEffort': record.get('chat_effort', ''),
                     'canApplyRoute': role_switch.selectable(bound, role),
+                    'canRestartChat': role_restart.selectable(bound, role),
                     'verified': bool(record.get('provider_route_confirmed')),
                     'delivery': record.get('delivery', {}).get('phase', '')}
              for role, record in bound.get('roles', {}).items()}
@@ -42,7 +51,16 @@ def describe_project(project: Path) -> dict:
                   and all(record.get('launch_phase') == 'launched' and not record.get('chat_session_id')
                           for record in bound['roles'].values()))
     return {'path': str(project), 'exists': project.is_dir(), 'bound': bool(bound), 'roles': roles,
-            'canSwitchToChat': bool(switchable)}
+            'canSwitchToChat': bool(switchable), 'canRecoverTeam': team_recovery.available(project, bound),
+            'receiver': team_recovery.receiver_state(project, bound)}
+
+
+def team_result(project, message):
+    try:
+        team_recovery.remember_native(project)
+    except (OSError, ValueError):
+        message += ' 原生团队绑定备份暂未更新。'
+    return {'message': message, 'project': describe_project(project)}
 
 
 def preferences() -> dict:
@@ -63,9 +81,6 @@ def catalog() -> dict:
         keys = {key: p for p in available for key in {p.key, f'{p.agent}/{p.id}'}}
         saved = choices.get(role)
         fallback = next((profile for profile in available if profile.role == role), default)
-        if role == 'engineer':
-            native = next((profile for profile in available if profile.ready and claude_route.applies(role, profile)), None)
-            fallback = native or (keys['claude/aiping-claude'] if fallback == default else fallback)
         initial_model = routes.MAIN_DEFAULT_MODEL if role == 'main' and fallback.id == routes.OFFICIAL else fallback.models[0]
         profile, model = (keys[saved[0]], saved[1]) if isinstance(saved, (list, tuple)) and len(saved) == 2 and saved[0] in keys else (
             fallback, initial_model)
@@ -76,7 +91,9 @@ def catalog() -> dict:
               'nativeEngineer': claude_route.applies('engineer', p),
               'mainDefault': routes.MAIN_DEFAULT_MODEL if p.id == routes.OFFICIAL else ''} for p in profiles]
     project = prefs.get('project') or str(routes.DEFAULT_PROJECT)
-    return {'profiles': cards, 'roles': roles, 'surface': prefs.get('surface', 'chat'), 'chatPermissions': native_chat.permissions(),
+    return {'profiles': cards, 'roles': roles, 'standalone': standalone.catalog(profiles), 'media': media.catalog(profiles),
+            'effortModels': effort.catalog(),
+            'surface': prefs.get('surface', 'chat'), 'chatPermissions': native_chat.permissions(),
             'project': describe_project(project_path(project))}
 
 
@@ -106,11 +123,28 @@ def choices(value: dict) -> dict:
 def dispatch(action: str, payload: dict) -> dict:
     if action == 'catalog':
         return catalog()
+    if action == 'codex-models':
+        return {'models': routes.codex_models(Orca(routes.OUTPUTS), timeout=12)}
+    if action == 'media-projects':
+        return media.projects(payload.get('preferred'), payload.get('current'))
+    if action == 'media-target':
+        project = media._project(payload.get('project'))
+        return {'path': str(project), 'folder': str(media_cache.cache_dir(project))}
+    if action == 'media-launch':
+        return {'message': media_session.launch(project_path(str(payload.get('project', ''))), payload,
+                                                 lambda line: emit({'progress': line}))}
+    if action == 'standalone-test':
+        return {'message': standalone.test(payload)}
+    if action == 'standalone-launch':
+        message = standalone.launch(project_path(str(payload.get('directory', ''))), payload,
+                                    lambda line: emit({'progress': line}))
+        return {'message': message}
     if action == 'save-chat-permission':
         updated = native_chat.save_permission(str(payload.get('role', '')), str(payload.get('mode', '')))
         return {'message': '已保存角色工具权限。', 'chatPermissions': updated}
     if action == 'save-api':
-        profile = routes.save_shared(*(str(payload.get(field, '')) for field in ('preset', 'model', 'key', 'auth')))
+        profile = routes.save_shared(*(str(payload.get(field, '')) for field in ('preset', 'model', 'key', 'auth')),
+                                     effort=str(payload.get('effort', '')))
         return {'message': 'API 配置已保存。', 'profile': profile, **catalog()}
     if action == 'save-role-api':
         role = payload.get('role')
@@ -136,9 +170,16 @@ def dispatch(action: str, payload: dict) -> dict:
         root.attributes('-topmost', True)
         try:
             folder = filedialog.askdirectory(parent=root, initialdir=routes.OUTPUTS,
-                                             title='选择研究项目文件夹', mustexist=True)
+                                             title='选择媒体项目文件夹' if payload.get('media') else
+                                             '选择工作文件夹' if payload.get('standalone') else '选择研究项目文件夹',
+                                             mustexist=True)
         finally:
             root.destroy()
+        if payload.get('media'):
+            return {'directory': str(Path(folder).resolve()) if folder else None}
+        if payload.get('standalone'):
+            return {'directory': str(Path(folder).resolve()) if folder else None,
+                    'project': describe_project(Path(folder).resolve()) if folder else None}
         return {'project': describe_project(Path(folder).resolve()) if folder else None}
     if action == 'probe':
         profile = next((p for p in routes.profiles(include_roles=True) if p.key == payload.get('profile')
@@ -177,23 +218,36 @@ def dispatch(action: str, payload: dict) -> dict:
         available = {profile.key: profile for profile in routes.profiles(include_roles=True)}
         profile, model = role_choice(role, payload.get('choice'), available)
         message = role_switch.apply(project, role, profile, model, lambda line: emit({'progress': line}))
+        return team_result(project, message)
+    if action == 'refresh-efforts':
+        project = project_path(payload.get('project', ''))
+        return {'message': role_restart.refresh_efforts(project, payload.get('role'), payload.get('sessionId'))}
+    if action == 'restart-role':
+        project = project_path(payload.get('project', ''))
+        message = role_restart.restart(project, payload.get('role'), lambda line: emit({'progress': line}),
+                                       expected_session=payload.get('sessionId'))
+        return team_result(project, message)
+    if action in {'recover-team', 'resume-receiver'}:
+        project = project_path(payload.get('project', ''))
+        message = team_recovery.recover(project, lambda line: emit({'progress': line}),
+                                        enable_receiver=action == 'resume-receiver')
         return {'message': message, 'project': describe_project(project)}
     if action in {'start', 'resume', 'switch-chat'}:
         project = project_path(payload.get('project', ''))
         if action == 'resume':
-            return {'message': routes.resume(project), 'project': describe_project(project)}
+            return team_result(project, routes.resume(project))
         picked = choices(payload.get('roles'))
         if action == 'switch-chat':
             import chat_switch
             message = chat_switch.switch(project, picked, lambda line: emit({'progress': line}))
-            return {'message': message, 'project': describe_project(project)}
+            return team_result(project, message)
         surface = str(payload.get('surface') or preferences().get('surface') or 'chat')
         if surface not in {'chat', 'terminal'}:
             raise ValueError('请选择 Orca 聊天或终端界面。')
         state.write(PREFERENCES, {'project': str(project), 'surface': surface,
                                   'roles': {role: (p.key, model) for role, (p, model) in picked.items()}})
         message = routes.start(project, picked, lambda line: emit({'progress': line}), surface=surface)
-        return {'message': message, 'project': describe_project(project)}
+        return team_result(project, message)
     if action == 'open-panel':
         client = Orca(routes.OUTPUTS)
         client.call('plugin', 'open', 'local.superaris-panel')

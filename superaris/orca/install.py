@@ -17,6 +17,7 @@ def main():
     agents = orca.call('agent', 'installed').get('result', {}).get('agents', [])
     if any(agent.get('id') == 'pi' for agent in agents):
         native_chat.install_permissions()
+        native_chat.refresh_existing()
     for folder, expected_key in [('orca-router', 'local.superaris-routes'), ('orca-panel', 'local.superaris-panel')]:
         path = str(routes.PANEL / folder)
         try:
@@ -26,7 +27,11 @@ def main():
             data = item.get('data', {})
             if item.get('code') != 'approval_required' or data.get('pluginKey') != expected_key:
                 raise
-            if data.get('grants', {}).get('capabilities') != []:
+            grants = data.get('grants', {})
+            expected = ['workspace:read'] if folder == 'orca-panel' else []
+            capabilities = grants.get('capabilities')
+            if (grants.get('execution') != 'trusted-worker' or not isinstance(capabilities, list)
+                    or [item.get('kind') if isinstance(item, dict) else item for item in capabilities] != expected):
                 raise ValueError('Unexpected Orca plugin capabilities.')
             reply = orca.call('plugin', 'install', path, '--approve', data['approvalFingerprint'], timeout=65)
         result = reply['result']['plugin']
