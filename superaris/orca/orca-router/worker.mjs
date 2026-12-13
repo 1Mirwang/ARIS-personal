@@ -23,7 +23,8 @@ function apiKey(route) {
     if (config.agent !== route.agent || config.endpoint !== route.endpoint || config.auth_field !== route.authField) {
       throw new Error('The local API card does not match this role.')
     }
-    if ((config.role && config.role !== route.role) || (config.effort || '') !== (route.effort || '') ||
+    const owner = route.role === 'standalone' ? route.credentialRole : route.role
+    if ((config.role && config.role !== owner) || (config.effort || '') !== (route.effort || '') ||
         (config.context_window ?? null) !== (route.contextWindow ?? null)) {
       throw new Error('The saved API parameters do not match this launch.')
     }
@@ -96,7 +97,7 @@ export default function activate(orca) {
           args.push('-c', 'model_provider=openai', '-c', 'forced_login_method=chatgpt')
         }
         if (route.effort) {
-          if (!/^(none|minimal|low|medium|high|xhigh)$/.test(route.effort)) throw new Error('Invalid reasoning effort.')
+          if (!/^(none|minimal|low|medium|high|xhigh|max)$/.test(route.effort)) throw new Error('Invalid reasoning effort.')
           args.push('-c', `model_reasoning_effort=${route.effort}`)
         }
         if (route.contextWindow != null) {
@@ -106,6 +107,10 @@ export default function activate(orca) {
           args.push('-c', `model_context_window=${route.contextWindow}`)
         }
       } else if (route.agent === 'claude' && route.card) {
+        if (route.effort) {
+          if (!/^(low|medium|high|xhigh|max)$/.test(route.effort)) throw new Error('Invalid Claude effort.')
+          args.push('--effort', route.effort)
+        }
         if (!['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN'].includes(route.authField)) throw new Error('Unsupported Claude authentication field.')
         env.ANTHROPIC_BASE_URL = route.endpoint === relay ? relay.slice(0, -3) : route.endpoint
         env.ANTHROPIC_API_KEY = route.authField === 'ANTHROPIC_API_KEY' ? apiKey(route) : ''
@@ -113,6 +118,11 @@ export default function activate(orca) {
         env.ANTHROPIC_MODEL = route.model
         for (const alias of ['SONNET', 'OPUS', 'HAIKU']) env[`ANTHROPIC_DEFAULT_${alias}_MODEL`] = route.model
         env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = '1'
+        if (route.role === 'standalone') {
+          if (!/^claude-[a-f0-9]{20}\.json$/.test(route.claudeSettings)) throw new Error('Invalid standalone settings file.')
+          const settings = join(process.env.LOCALAPPDATA, 'SuperARIS-Orca', 'standalone', route.claudeSettings)
+          args.push('--settings', "'" + settings.replaceAll("'", "''") + "'")
+        }
       } else if (route.agent !== 'agy' || route.card !== null || route.source !== 'official') {
         throw new Error('Unsupported client and provider combination.')
       }

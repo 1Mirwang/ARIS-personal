@@ -39,7 +39,10 @@ def revise(run, why):
     if len(run['rounds']) >= MAX_ROUNDS:
         advance(run, 'human', f'Review round limit reached. {why}')
         return
-    run['rounds'].append({'proposals': {}, 'reviews': {}, 'votes': {}, 'runoff': {}, 'shortlist': []})
+    slate = {'proposals': {}, 'reviews': {}, 'votes': {}, 'runoff': {}, 'shortlist': []}
+    if run['schema'] >= 2:
+        slate.update(drafts={}, discussions=[], consultations=[])
+    run['rounds'].append(slate)
     run['candidate'] = None
     advance(run, 'collect', why)
 
@@ -82,10 +85,21 @@ def summarize_votes(run, slate, votes, runoff):
 def status(run):
     slate = run['rounds'][-1]
     ballot = 'runoff' if run['phase'] == 'runoff' else 'votes'
-    result = {'phase': run['phase'], 'round': len(run['rounds']), 'maxRounds': MAX_ROUNDS,
+    result = {'schema': run['schema'], 'phase': run['phase'], 'round': len(run['rounds']), 'maxRounds': MAX_ROUNDS,
             'submitted': sorted(slate['proposals']), 'reviews': sum(map(len, slate['reviews'].values())),
             'voted': sorted(slate[ballot]), 'shortlist': slate['shortlist'], 'candidate': run['candidate'],
             'lastDecision': run['history'][-1]}
+    if 'drafts' in slate:
+        result['draftsSubmitted'] = sorted(slate['drafts'])
+        result['discussionPass'] = len(slate['discussions'])
+        if slate['discussions']:
+            current = slate['discussions'][-1]
+            result['commentsSubmitted'] = sorted(current['comments'])
+            result['fusionsSubmitted'] = sorted(current['fusions'])
+        if run['phase'] == 'consult':
+            result['question'] = slate['consultations'][-1]['question']
+    if run.get('requirements'):
+        result['requirements'] = {'file': run['requirements'][-1]['file'], 'version': len(run['requirements'])}
     if run['phase'].startswith('scope-'):
         issue = run['scopeIssues'][-1]
         result['scopeIssue'] = {key: value for key, value in issue.items() if key != 'votes'}
@@ -95,10 +109,21 @@ def status(run):
     return result
 
 
+def shared_discussion(discussion):
+    return {key: value for key, value in discussion.items()
+            if key not in {'comments', 'fusions'} or len(value) == len(ROLES)}
+
+
 def bundle(run):
     current = status(run)
     slate = run['rounds'][-1]
     data = {'status': current, 'brief': run['brief'], 'search': run['search'], 'authors': AUTHORS}
+    if run.get('requirements'):
+        data['requirements'] = run['requirements'][-1]
+    if 'drafts' in slate and len(slate['drafts']) == len(ROLES):
+        data['drafts'] = slate['drafts']
+        data['consultations'] = slate['consultations']
+        data['discussions'] = [shared_discussion(item) for item in slate['discussions']]
     if run.get('scopeIssues'):
         data['resolvedScopeIssues'] = [issue for issue in run['scopeIssues'] if 'outcome' in issue]
     if len(slate['proposals']) == len(AUTHORS):
@@ -112,6 +137,10 @@ def bundle(run):
         previous = run['rounds'][-2]
         data['previousRound'] = {key: previous[key] for key in ('proposals', 'reviews', 'votes', 'runoff')
                                  if key not in {'votes', 'runoff'} or len(previous[key]) == len(ROLES)}
+        if previous.get('discussions'):
+            data['previousRound']['drafts'] = previous['drafts']
+            data['previousRound']['lastDiscussion'] = shared_discussion(previous['discussions'][-1])
+            data['previousRound']['consultations'] = previous['consultations']
     if run['phase'] in {'write', 'done'}:
         data['approvedProposal'] = slate['proposals'][run['candidate']]
     return data
@@ -120,7 +149,7 @@ def bundle(run):
 def scope_decision(run, args, why):
     phase = run['phase']
     if args.action == 'scope-open':
-        require(phase in {'collect', 'review', 'vote', 'runoff', 'search', 'main-check', 'write'},
+        require(phase in {'collect', 'discuss', 'fusion', 'route', 'review', 'vote', 'runoff', 'search', 'main-check', 'write'},
                 'Open a scope question only during active proposal work.')
         issues = run.setdefault('scopeIssues', [])
         require(args.issue.strip() and all(item['id'] != args.issue for item in issues),
@@ -163,6 +192,52 @@ def scope_decision(run, args, why):
         advance(run, 'stopped' if outcome == 'stop' else issue['origin'], why)
 
 
+def start_discussion(run, why):
+    run['rounds'][-1]['discussions'].append({'prompt': why, 'comments': {}, 'fusions': {}})
+    advance(run, 'discuss', why)
+
+
+def discussion_action(run, args, project, why):
+    slate = run['rounds'][-1]
+    phase = run['phase']
+    action = args.action
+    require('drafts' in slate, 'This saved run uses the original review workflow.')
+    if action in {'comment', 'fusion'}:
+        is_comment = action == 'comment'
+        require(phase == ('discuss' if is_comment else 'fusion'), 'This submission is not pending.')
+        current = slate['discussions'][-1]
+        entries = current['comments' if is_comment else 'fusions']
+        require(args.role not in entries, 'This role has already submitted in this discussion.')
+        entries[args.role] = artifact(project, args.file)
+        if len(entries) == len(ROLES):
+            advance(run, 'fusion' if is_comment else 'route',
+                    'All comments are available to the authors.' if is_comment else 'All three fusion drafts are ready for Main.')
+        return
+    if action == 'consult-reply':
+        require(phase == 'consult', 'No discussion question is waiting for a human reply.')
+        issue = slate['consultations'][-1]
+        issue['reply'] = why
+        advance(run, issue['origin'], why)
+        return
+    if args.choice == 'human':
+        require(phase in {'discuss', 'fusion', 'route'}, 'Consult during discussion or before review.')
+        slate['consultations'].append({'question': why, 'origin': phase, 'pass': len(slate['discussions'])})
+        advance(run, 'consult', why)
+        return
+    require(phase == 'route', 'Main routes only after all three fusion drafts are ready.')
+    if args.choice == 'review':
+        current = slate['discussions'][-1]
+        slate['proposals'] = {key: current['fusions'][role] for key, role in AUTHORS.items()}
+        advance(run, 'review', why)
+    elif args.choice == 'discuss':
+        require(len(slate['discussions']) < 2, 'Discussion limit reached. Choose review, search, revise or human.')
+        start_discussion(run, why)
+    elif args.choice == 'revise':
+        revise(run, why)
+    elif args.choice == 'search':
+        advance(run, 'search' if len(run['rounds']) < MAX_ROUNDS else 'human', why)
+
+
 def apply(run, args, project):
     slate = run['rounds'][-1]
     phase = run['phase']
@@ -173,12 +248,20 @@ def apply(run, args, project):
         require(why, 'Record a specific reason.')
     if action.startswith('scope-'):
         scope_decision(run, args, why)
+    elif action in {'comment', 'fusion', 'route', 'consult-reply'}:
+        discussion_action(run, args, project, why)
     elif action == 'proposal':
         candidate = next(key for key, role in AUTHORS.items() if role == args.role)
-        require(phase == 'collect' and candidate not in slate['proposals'], 'This role has already submitted or proposals are closed.')
-        slate['proposals'][candidate] = artifact(project, args.file)
-        if len(slate['proposals']) == len(AUTHORS):
-            advance(run, 'review', 'All three proposals are frozen and available for cross-review.')
+        drafts = slate.get('drafts', slate['proposals'])
+        require(phase == 'collect' and candidate not in drafts, 'This role has already submitted or proposals are closed.')
+        if 'drafts' in slate:
+            require(drafts or args.role == 'main', 'Record Main’s independent draft first.')
+        drafts[candidate] = artifact(project, args.file)
+        if len(drafts) == len(AUTHORS):
+            if 'drafts' in slate:
+                start_discussion(run, 'Compare the three independent drafts and share decisive evidence.')
+            else:
+                advance(run, 'review', 'All three proposals are frozen and available for cross-review.')
     elif action == 'review':
         require(phase == 'review' and AUTHORS[args.candidate] != args.role, 'Only cross-reviews of this round are eligible.')
         reviews = slate['reviews'].setdefault(args.candidate, {})
@@ -191,6 +274,8 @@ def apply(run, args, project):
         runoff = phase == 'runoff'
         votes = slate['runoff' if runoff else 'votes']
         require(args.role not in votes, 'This role has already voted.')
+        if 'drafts' in slate:
+            require(votes or args.role == 'main', 'Record Main’s independent ballot first.')
         rank = [item.strip() for item in args.rank.split(',')] if args.rank else []
         options = slate['shortlist'] if runoff else AUTHORS
         if args.choice == 'select':
@@ -201,7 +286,7 @@ def apply(run, args, project):
         if len(votes) == len(ROLES):
             summarize_votes(run, slate, votes, runoff)
     elif action == 'search':
-        require(phase == 'search', 'Additional search needs a majority or an explicit human decision.')
+        require(phase == 'search', 'Additional search is not pending.')
         run['search'].append(artifact(project, args.file))
         if len(run['rounds']) < MAX_ROUNDS:
             revise(run, 'The additional search summary is frozen for all roles.')
@@ -260,15 +345,20 @@ def cli():
     parser.add_argument('--project', required=True, type=Path)
     parser.add_argument('--run', required=True)
     commands = parser.add_subparsers(dest='action', required=True)
-    for name in ('init', 'proposal', 'review', 'search', 'finish'):
+    for name in ('init', 'proposal', 'comment', 'fusion', 'review', 'search', 'finish'):
         item = commands.add_parser(name)
-        if name in ('proposal', 'review'):
+        if name in ('proposal', 'comment', 'fusion', 'review'):
             item.add_argument('role', choices=ROLES)
         if name == 'review':
             item.add_argument('candidate', choices=AUTHORS)
         item.add_argument('--file', required=True, type=Path)
     for name in ('status', 'bundle', 'export'):
         commands.add_parser(name)
+    packet = commands.add_parser('handoff', help='Format a short visible chat assignment for an existing work packet.')
+    packet.add_argument('role', choices=ROLES)
+    packet.add_argument('--task', required=True, help='One short line naming the concrete deliverable')
+    packet.add_argument('--file', type=Path, help='Optional packet containing new material for this task')
+    packet.add_argument('--known-version', type=int, help='Requirements version confirmed in this role session for this run')
     for name, choices in (('scope-open', ()), ('scope-vote', ('keep', 'ask')),
                           ('scope-check', ('pass', 'veto')), ('scope-reply', ('keep', 'revise', 'stop'))):
         item = commands.add_parser(name)
@@ -279,7 +369,10 @@ def cli():
             item.add_argument('choice', choices=choices)
         item.add_argument('--reason', required=True)
     commands.add_parser('return-draft').add_argument('--reason', required=True)
+    commands.add_parser('consult-reply').add_argument('--reason', required=True)
+    commands.add_parser('requirements-update').add_argument('--reason', required=True)
     for name, choices in (('vote', ('select', 'search', 'human', 'revise')),
+                          ('route', ('review', 'discuss', 'human', 'search', 'revise')),
                           ('main-check', ('pass', 'veto')), ('human', ('approve', 'revise', 'search', 'stop'))):
         item = commands.add_parser(name)
         if name == 'vote':
@@ -301,6 +394,11 @@ def main(args):
     require(folder.is_relative_to(project) and ledger.resolve().is_relative_to(folder), 'The run must remain inside the project.')
     if args.action == 'init':
         brief = artifact(project, args.file)
+        requirements_path = Path('notes') / args.run / 'REQUIREMENTS.md'
+        require((project / requirements_path).is_file(), f'Main must first write {requirements_path.as_posix()}.')
+        requirements = artifact(project, requirements_path)
+        require((project / args.file).resolve() != (project / requirements_path).resolve(),
+                'Keep the literature brief in a separate file from the requirements.')
         folder.mkdir(parents=True, exist_ok=True)
     else:
         require(ledger.is_file(), 'This run has not been initialized. Use init with the shared brief.')
@@ -310,18 +408,51 @@ def main(args):
         row = database.execute('SELECT document FROM workflow WHERE id = 1').fetchone()
         if args.action == 'init':
             require(row is None, 'This run already exists. Use status to resume it.')
-            run = {'schema': 1, 'rounds': [], 'history': [], 'candidate': None, 'brief': brief, 'search': []}
+            run = {'schema': 3, 'rounds': [], 'history': [], 'candidate': None, 'brief': brief, 'search': [],
+                   'requirements': [dict(requirements, version=1, reason='Original assignment')]}
             revise(run, 'The shared brief is frozen.')
         else:
             require(row, 'This run has no saved state.')
             run = json.loads(row[0])
             if args.action == 'bundle':
                 return bundle(run)
+            if args.action == 'handoff':
+                require(run['phase'] not in {'done', 'stopped'}, 'This run is closed.')
+                title = args.task.strip()
+                require(0 < len(title) <= 100 and len(title.splitlines()) == 1,
+                        'Give the task a short single-line title (100 characters or fewer).')
+                lines = [title]
+                if run.get('requirements'):
+                    req = run['requirements'][-1]
+                    require(artifact(project, req['file'])['text'] == req['text'], 'Register the updated requirements first.')
+                    if args.known_version != req['version']:
+                        lines.append(f"需求 v{req['version']}：{req['file']}")
+                elif args.known_version is None:
+                    lines.append(f"共享简报：{run['brief']['file']}")
+                if args.file:
+                    lines.append(artifact(project, args.file)['file'])
+                return {'text': '\n'.join(lines)}
             if args.action == 'status':
                 return status(run)
             if args.action == 'export':
                 return export(folder, run)
-            apply(run, args, project)
+            if args.action == 'requirements-update':
+                require(run.get('requirements'), 'This saved run uses its original shared brief.')
+                require(run['phase'] not in {'done', 'stopped'}, 'This run is closed.')
+                reason = args.reason.strip()
+                require(reason, 'Record the user clarification or decision behind the revision.')
+                versions = run['requirements']
+                updated = artifact(project, versions[-1]['file'])
+                require(updated['text'] != versions[-1]['text'], 'The requirements are already current.')
+                versions.append(dict(updated, version=len(versions) + 1, reason=reason,
+                                     round=len(run['rounds']), phase=run['phase']))
+                advance(run, run['phase'], f'Requirements v{len(versions)}: {reason}')
+            else:
+                if run.get('requirements'):
+                    latest = run['requirements'][-1]
+                    require(artifact(project, latest['file'])['text'] == latest['text'],
+                            'Requirements changed on disk. Reconcile and record the revision before continuing.')
+                apply(run, args, project)
         database.execute('INSERT OR REPLACE INTO workflow VALUES (1, ?)', (json.dumps(run, ensure_ascii=False),))
     if args.action == 'finish':
         return {**status(run), **export(folder, run)}

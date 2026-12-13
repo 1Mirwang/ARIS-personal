@@ -12,6 +12,7 @@ import sqlite3
 import subprocess
 import time
 import tomllib
+import effort as tuning
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -39,7 +40,7 @@ GEMINI_DEFAULT = 'gemini-4-carbon'
 AIPING_ANTHROPIC = 'https://aiping.cn/api/v1/anthropic'
 MODEL = re.compile(r'[a-z0-9][a-z0-9._:/-]{0,127}', re.I)
 ENDPOINT = re.compile(r'(?:https://[a-z0-9.-]+|http://(?:127\.0\.0\.1|localhost))(?::[0-9]{1,5})?(?:/[a-z0-9._~/-]*)?', re.I)
-REASONING_LEVELS = {'none', 'minimal', 'low', 'medium', 'high', 'xhigh'}
+REASONING_LEVELS = {'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'}
 HIDDEN = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 
 
@@ -102,6 +103,8 @@ def gemini_base(endpoint: str) -> str:
 
 
 def resolve_model(agent: str, endpoint: str, model: str) -> str:
+    if agent == 'claude' and endpoint == RELAY and model.casefold() == 'opus-5.5':
+        return 'claude-opus-5-5'
     if agent != 'gemini':
         return model
     model = model.removeprefix('models/')
@@ -136,8 +139,10 @@ def save_api(name: str, agent: str, endpoint: str, model: str, key: str, auth_fi
         auth_field = 'GEMINI_API_KEY'
     elif auth_field not in {'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN'}:
         auth_field = 'ANTHROPIC_AUTH_TOKEN'
-    if effort and (agent != 'codex' or effort not in REASONING_LEVELS):
-        raise ValueError('请选择受支持的 Codex 推理强度。')
+    levels = tuning.levels(agent, model)
+    if effort and (effort not in REASONING_LEVELS or (levels or agent != 'codex')
+                   and ('off' if effort == 'none' else effort) not in levels):
+        raise ValueError('所选模型没有这个推理档位，请改用模型默认或重新选择。')
     if context_window and (agent != 'codex' or not re.fullmatch(r'[0-9]{1,8}', context_window)
                            or not 1024 <= int(context_window) <= 10000000):
         raise ValueError('上下文窗口请输入 1024 至 10000000 之间的整数，单位为 token。')
@@ -160,13 +165,13 @@ def save_api(name: str, agent: str, endpoint: str, model: str, key: str, auth_fi
     return f'{agent}/{identifier}'
 
 
-def save_shared(preset_id: str, model: str, key: str, auth: str) -> str:
+def save_shared(preset_id: str, model: str, key: str, auth: str, *, effort: str = '') -> str:
     template = PRESETS.get(preset_id)
     if not template:
         raise ValueError('请先选择 AI Ping 或新中转的协议。')
     base = next(p for p in profiles() if p.key == template.key)
     return save_api(template.label, template.agent, template.endpoint, model, key, auth,
-                    base=base, preset_id=preset_id)
+                    base=base, preset_id=preset_id, effort=effort)
 
 
 def _local_profiles(include_roles: bool) -> list[Profile]:
@@ -251,9 +256,17 @@ def _aiping_cards() -> list[Profile]:
     return result
 
 
+def codex_models(client: Orca, *, timeout: float = 55) -> tuple[str, ...]:
+    """Use Orca's active account, which may differ from the desktop Codex account."""
+    reply = client.call('agent', 'models', '--agent', 'codex', timeout=timeout)
+    rows = reply.get('result', {}).get('models') or []
+    return tuple(dict.fromkeys(row['id'] for row in rows if isinstance(row, dict)
+                               and isinstance(row.get('id'), str) and MODEL.fullmatch(row['id'])))
+
+
 def profiles(*, include_roles: bool = False) -> list[Profile]:
     result = [Profile(OFFICIAL, 'codex', 'ChatGPT 官方订阅 · Codex', '官方订阅',
-                      ('gpt-5.6-luna', MAIN_DEFAULT_MODEL, 'gpt-6.2-sol'), source='official')]
+                      ('gpt-5.6-luna', 'gpt-6.3-astra', MAIN_DEFAULT_MODEL, 'gpt-6.2-sol'), source='official')]
     result.append(Profile(GOOGLE_SUBSCRIPTION, 'agy', 'Gemini 官方订阅 · Antigravity', 'Google Antigravity · 官方订阅',
                           ('gemini-4-carbon-high', 'gemini-4-carbon-medium', 'gemini-4-carbon-low',
                            'gemini-4-neon-high', 'gemini-4-neon-medium', 'gemini-4-hydrogen-high'), source='official'))
@@ -360,26 +373,66 @@ def antigravity_disabled(text: str) -> bool:
     return 'this service has been disabled in this account' in ' '.join(text.casefold().split())
 
 
+def antigravity_model(selection: str) -> tuple[str, str]:
+    model, _, effort = selection.rpartition('-')
+    return (model, effort) if model and effort in {'low', 'medium', 'high', 'xhigh', 'max'} else (selection, '')
+
+
+def probe_antigravity(selection: str, prompt: str) -> str:
+    binary = shutil.which('agy.exe') or str(Path(os.environ['LOCALAPPDATA']) / 'agy/bin/agy.exe')
+    if not Path(binary).is_file():
+        raise ValueError('请安装 Google 官方 Antigravity CLI。')
+    cwd = DATA / 'probe'
+    cwd.mkdir(parents=True, exist_ok=True)
+    model, effort = antigravity_model(selection)
+    arguments = [binary, '--model', model, '--mode', 'plan', '--output-format', 'json', '--print-timeout', '90s']
+    if effort:
+        arguments += ['--effort', effort]
+    try:
+        result = subprocess.run([*arguments, '-p', prompt], cwd=cwd, stdin=subprocess.DEVNULL,
+                                capture_output=True, encoding='utf-8', errors='replace', timeout=100, creationflags=HIDDEN)
+    except subprocess.TimeoutExpired as error:
+        raise ValueError('Antigravity CLI 测试超时。请稍后重试或在原生对话里测试。') from error
+    try:
+        packet = json.loads(result.stdout)
+    except ValueError:
+        packet = {}
+    packet = packet if isinstance(packet, dict) else {}
+    details = ' '.join(str(part or '').casefold() for part in (packet.get('error'), result.stderr))
+    if antigravity_disabled(details):
+        raise ValueError('官方 Antigravity 返回账号停用提示。请在官方客户端检查账号并使用官方申诉入口。')
+    if 'user location is not supported' in details:
+        raise ValueError('Google 拒绝了这次 Antigravity CLI 请求（HTTP 400，当前请求所在地区不受支持）。请核对 Google 账号关联地区和 Antigravity 支持地区。')
+    if any(word in details for word in ('verification required', 'verification_required', 'validation_required')):
+        raise ValueError('Google 要求验证当前账号。请在 Antigravity 的官方 Google 登录页面完成验证。')
+    if any(word in details for word in ('authentication required', 'not signed in', 'unauthenticated', 'accounts.google.com/o/oauth')):
+        raise ValueError('本机 Antigravity CLI 需要重新登录。请在官方 agy 中完成 Google 登录。')
+    if any(word in details for word in ('resource_exhausted', 'rate limit', 'quota exceeded', 'quota exhausted')):
+        raise ValueError('Antigravity 官方线路当前触发了额度或速率限制。')
+    if any(word in details for word in ('timed out', 'timeout', 'deadline exceeded')):
+        raise ValueError('Antigravity CLI 测试超时。请稍后重试或在原生对话里测试。')
+    response = packet.get('response')
+    if result.returncode == 0 and packet.get('status') == 'SUCCESS' and isinstance(response, str) and response.strip():
+        target = f'{model} · {effort}' if effort else model
+        return f'Antigravity CLI 已回复（{target}）'
+    if any(word in details for word in ('model not found', 'unknown model', 'invalid model', 'invalid effort')):
+        raise ValueError(f'Antigravity CLI 未接受模型或推理强度（{selection}）。请核对当前账号的模型列表。')
+    raise ValueError('Antigravity CLI 未返回可用的测试回复。可在 Orca 原生对话中单独核对。')
+
+
 def probe(profile: Profile, model: str) -> str:
     model = resolve_model(profile.agent, profile.endpoint, model)
     validate(profile, model)
     marker = 'SUPERARIS_CONNECTION_OK'
     prompt = f'Reply with exactly {marker}. Do not call tools.'
     if profile.id == GOOGLE_SUBSCRIPTION:
-        binary = shutil.which('agy.exe') or str(Path(os.environ['LOCALAPPDATA']) / 'agy/bin/agy.exe')
-        if not Path(binary).is_file():
-            raise ValueError('请安装 Google 官方 Antigravity CLI 并登录订阅账号。')
-        cwd = DATA / 'probe'
-        cwd.mkdir(parents=True, exist_ok=True)
-        result = subprocess.run([binary, '--model', model, '--mode', 'plan', '--print-timeout', '90s', '-p', prompt],
-                                cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True, encoding='utf-8',
-                                errors='replace', timeout=100, creationflags=HIDDEN)
-        if result.returncode == 0 and marker in result.stdout.splitlines():
-            return 'Gemini 官方订阅已回复'
-        if antigravity_disabled(result.stdout + result.stderr):
-            raise ValueError('官方 Antigravity 返回账号停用提示。请在官方客户端检查账号并使用官方申诉入口。')
-        raise ValueError('Antigravity 未返回测试回复，请在官方 CLI 核对登录、模型和额度。')
+        return probe_antigravity(model, prompt)
     if profile.id == OFFICIAL:
+        client = Orca(OUTPUTS)
+        if active_codex_account(client):
+            if model not in codex_models(client):
+                raise ValueError('当前 Orca 托管账号未列出这个模型。请在 Orca 检查该账号的模型权限。')
+            return 'Orca 托管账号的模型目录已确认'
         codex = shutil.which('codex.exe') or shutil.which('codex.cmd') or shutil.which('codex')
         if not codex:
             raise ValueError('找不到 Codex CLI。')
@@ -403,10 +456,11 @@ def probe(profile: Profile, model: str) -> str:
         raise ValueError('官方订阅未返回测试回复。请核对 Orca 的 Codex 登录和模型。')
 
     url = urlsplit(profile.endpoint)
+    selected = tuning.initial(profile.agent, model, profile.effort)
     if profile.agent == 'codex':
         body = {'model': model, 'input': prompt, 'stream': True, 'store': False, 'max_output_tokens': 128}
-        if profile.effort:
-            body['reasoning'] = {'effort': profile.effort}
+        if selected:
+            body['reasoning'] = {'effort': 'none' if selected == 'off' else selected}
         path = '/responses'
         headers = {'Accept': 'text/event-stream', 'Authorization': f'Bearer {_secret(profile)}'}
         if profile.endpoint == RELAY:
@@ -415,16 +469,21 @@ def probe(profile: Profile, model: str) -> str:
         url = urlsplit(gemini_base(profile.endpoint))
         path = f'/v1beta/models/{model}:generateContent'
         body = {'contents': [{'parts': [{'text': prompt}]}]}
+        if selected and selected != 'off':
+            body['generationConfig'] = {'thinkingConfig': {'thinkingLevel': selected.upper()}}
         headers = {'x-goog-api-key': _secret(profile)}
     else:
         if profile.endpoint == RELAY:
             url = urlsplit(RELAY_ORIGIN)
-        body = {'model': model, 'messages': [{'role': 'user', 'content': prompt}], 'max_tokens': 64}
+        # A reasoning model can spend the whole response budget before its first text block.
+        body = {'model': model, 'messages': [{'role': 'user', 'content': prompt}], 'max_tokens': 1024}
+        if selected:
+            body.update(thinking={'type': 'adaptive'}, output_config={'effort': selected})
         path = '/v1/messages'
         headers = _claude_headers(_secret(profile), profile.auth_field)
     headers['Content-Type'] = 'application/json'
     connection_type = http.client.HTTPSConnection if url.scheme == 'https' else http.client.HTTPConnection
-    connection = connection_type(url.hostname, url.port, timeout=25)
+    connection = connection_type(url.hostname, url.port, timeout=45 if profile.agent == 'claude' else 25)
     try:
         connection.request('POST', url.path + path, body=json.dumps(body).encode(), headers=headers)
         response = connection.getresponse()
@@ -433,6 +492,24 @@ def probe(profile: Profile, model: str) -> str:
                 raise ValueError('Gemini 中转返回上游账号停用提示。请交由中转商核对上游线路。')
         if profile.agent == 'gemini' and response.status == 404:
             raise ValueError(f'中转返回 HTTP 404，未找到模型 {model} 的接口。请核对该 Key 的模型列表和 Base URL。')
+        if profile.agent == 'claude' and response.status == 404:
+            try:
+                payload = json.loads(response.read(16_384))
+            except ValueError:
+                payload = {}
+            error = payload.get('error') if isinstance(payload, dict) else None
+            if isinstance(error, dict) and 'model_not_found' in (error.get('type'), error.get('code')):
+                raise ValueError(f'上游返回 HTTP 404，此 Key 的线路未提供模型 {model}。请核对中转的模型列表。')
+            raise ValueError(f'Anthropic Messages 返回 HTTP 404（{url.path + path}）。请核对 Base URL 和模型 ID。')
+        if profile.agent == 'codex' and profile.endpoint == PRESETS['aiping-codex'].endpoint and response.status == 422:
+            try:
+                error = json.loads(response.read(16_384))
+            except ValueError:
+                error = None
+            if isinstance(error, dict) and '不支持 responses 接口格式' in str(error.get('msg', '')):
+                hint = '请到「媒体生成」选择该模型。' if model == 'Doubao-Seedream-5.5' else (
+                    '请到「单独对话」选择 Claude Code · AI Ping 测试该模型。')
+                raise ValueError(f'AI Ping 返回 HTTP 422：{model} 在这条线路上不支持 Responses。{hint}')
         if response.status != 200:
             raise ValueError(f'上游返回 HTTP {response.status}。')
         if profile.agent == 'codex':
@@ -463,6 +540,8 @@ def probe(profile: Profile, model: str) -> str:
             result = json.loads(response.read(100_000))
             if any(marker in item.get('text', '') for item in result.get('content', []) if item.get('type') == 'text'):
                 return 'Anthropic API 已回复'
+            if result.get('stop_reason') == 'max_tokens':
+                raise ValueError('Anthropic 接口已连接，但模型在输出测试正文前达到了生成上限。请再测试一次。')
         raise ValueError('上游未返回完整的测试回复。')
     finally:
         connection.close()
@@ -509,11 +588,22 @@ def _ensure_plugin(client: Orca) -> None:
         raise ValueError('Orca 的 SuperARIS Role Routing 插件未启用。请检查 Orca → Settings → Plugins。')
 
 
+def active_codex_account(client: Orca) -> str | None:
+    accounts = client.call('account', 'list', '--agent', 'codex').get('result', {})
+    active = accounts.get('activeAccountIdsByRuntime', {}).get('host', accounts.get('activeAccountId'))
+    if active:
+        record = next((item for item in accounts.get('accounts', []) if item.get('id') == active), None)
+        if record and record.get('managedHomeRuntime', 'host') == 'host' and not record.get('needsSignIn'):
+            return active
+        raise ValueError('Orca 的 Windows Codex 托管账号需要重新登录。')
+    if (accounts.get('systemDefault') or {}).get('authKind') != 'oauth':
+        raise ValueError('请在 Orca 登录一个 ChatGPT 账号并选择该账号。')
+    return None
+
+
 def check_official_account(client: Orca, choices: dict) -> None:
     if any(profile.id == OFFICIAL for profile, _ in choices.values()):
-        account = client.call('account', 'list', '--agent', 'codex').get('result', {})
-        if account.get('activeAccountId') or account.get('systemDefault', {}).get('authKind') != 'oauth':
-            raise ValueError('请让 Orca 的 Codex 使用已登录 ChatGPT 的 System default 账户。')
+        active_codex_account(client)
 
 
 def start(project: Path, choices: dict[str, tuple[Profile, str]], progress, *, surface: str = 'terminal') -> str:
